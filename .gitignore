@@ -1,0 +1,12 @@
+*.jks
+*.keystore
+key.properties
+local.properties
+.gradle/
+build/
+app/build/
+.idea/
+*.iml
+*.bak
+.DS_Store
+Thumbs.db

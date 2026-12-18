@@ -1,0 +1,89 @@
+name: Build and Release Signed APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (if wrapper missing)
+        if: hashFiles('gradlew') == ''
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > app/release.jks
+          printf "storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
+            "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > key.properties
+
+      - name: Build signed release APK
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease --no-daemon
+          else
+            gradle assembleRelease --no-daemon
+          fi
+
+      - name: Package APK and latest.json
+        id: pkg
+        run: |
+          VER_CODE=$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
+          VER_NAME=$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | cut -d'"' -f2 | head -n1)
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then TAG="v${VER_NAME}"; fi
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          APK_NAME="AttendLock-v${VER_NAME}.apk"
+          mkdir -p release_out
+          cp "$APK_SRC" "release_out/${APK_NAME}"
+          SHA256=$(sha256sum "release_out/${APK_NAME}" | awk '{print $1}')
+          NOTES=$(git log -1 --pretty=%s | sed 's/"/\\"/g')
+          cat > release_out/latest.json <<EOF
+          {
+            "versionCode": ${VER_CODE},
+            "versionName": "${VER_NAME}",
+            "apkUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_NAME}",
+            "sha256": "${SHA256}",
+            "minSupportedVersionCode": 1,
+            "releaseNotes": "${NOTES}"
+          }
+          EOF
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: AttendLock ${{ steps.pkg.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release_out/${{ steps.pkg.outputs.apk_name }}
+            release_out/latest.json
+
+      - name: Clean up signing files
+        if: always()
+        run: rm -f app/release.jks key.properties
