@@ -112,7 +112,7 @@ class TeacherReceiptGattServer(private val context: Context) {
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             val addr = device?.address ?: return
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            if (newState == BluetoothProfile.STATE_CONNECTED || newState == BluetoothProfile.STATE_DISCONNECTED) {
                 buffers.remove(addr)
             }
         }

@@ -566,7 +566,6 @@ object TeacherOfflineStore {
                     val settledLocalIds = mutableSetOf<String>()
                     for (s in scans) {
                         val r = resultByLocalId[s.localId]
-                            ?: res.scanResults.firstOrNull { it.rollNo.equals(s.rollNo, ignoreCase = true) }
                         if (r != null && r.status in settledStatuses) {
                             settledLocalIds.add(s.localId)
                         } else {

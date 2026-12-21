@@ -119,6 +119,7 @@ class TeacherActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var networkCallbackRegistered = false
 
+    private var wasOnline = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         private fun onValidatedOnline() {
             mainHandler.post {
@@ -138,7 +139,19 @@ class TeacherActivity : AppCompatActivity() {
         override fun onAvailable(network: Network) {
             if (isOnline()) onValidatedOnline()
         }
+        override fun onLost(network: android.net.Network) {
+            wasOnline = false
+        }
+
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val attendLockOnline = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!attendLockOnline) {
+                wasOnline = false
+                return
+            }
+            if (wasOnline) return
+            wasOnline = true
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                 onValidatedOnline()
             }
@@ -1066,7 +1079,7 @@ class TeacherActivity : AppCompatActivity() {
         }
 
         val box = liveRosterContainer ?: return
-        val sig = latestRosterRecords.joinToString("|") { "${safeStr(it.studentId)}:${safeStr(it.status)}:${safeStr(it.displayName)}" }
+        val sig = latestRosterRecords.joinToString("|") { "${safeStr(it.studentId)}:${safeStr(it.status)}:${safeStr(it.displayName)}:${it.bleVerified}:${safeList(it.flags).joinToString(",")}" }
         if (!forceRosterRedraw && sig == lastRenderedRosterSig && box.childCount > 0) return
         lastRenderedRosterSig = sig
 
@@ -2818,7 +2831,7 @@ class TeacherActivity : AppCompatActivity() {
         scheduleId: String? = null
     ) {
         val code = courseCode.trim().uppercase()
-        val nowMs = System.currentTimeMillis()
+        val nowMs = System.currentTimeMillis() + serverClockOffsetMs
         val sid = "${code}_${nowMs}"
         val sec = generateLocalHexSecret(24)
         val winUntil = nowMs + 600_000L

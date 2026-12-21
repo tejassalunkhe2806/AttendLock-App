@@ -101,6 +101,7 @@ class StudentActivity : AppCompatActivity() {
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var studentNetRegistered = false
+    private var wasOnline = false
     private val studentNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         private fun onValidatedOnline() {
             mainHandler.post {
@@ -127,11 +128,20 @@ class StudentActivity : AppCompatActivity() {
             if (isOnline()) onValidatedOnline()
         }
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val attendLockOnline = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!attendLockOnline) {
+                wasOnline = false
+                return
+            }
+            if (wasOnline) return
+            wasOnline = true
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                 onValidatedOnline()
             }
         }
         override fun onLost(network: Network) {
+            wasOnline = false
             mainHandler.post { updateReadinessChips() }
         }
     }
@@ -1205,6 +1215,7 @@ class StudentActivity : AppCompatActivity() {
 
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         dialog.setOnDismissListener {
+            activeCamera?.cameraInfo?.zoomState?.removeObservers(this@StudentActivity)
             mainHandler.removeCallbacks(autoFocusTicker)
             try {
                 activeCamera?.cameraControl?.enableTorch(false)
