@@ -1,10 +1,16 @@
 package com.attendance.prototype
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Log
 import androidx.work.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.*
+import java.util.concurrent.TimeUnit
 
 data class HealthResponse(val status: String = "", val serverTimeMs: Long = 0L)
 data class ChallengeResponse(val challengeBase64: String, val challengeToken: String, val expiresAtMs: Long)
@@ -148,6 +154,15 @@ data class StudentsOverviewResponse(
     val serverTimeMs: Long = 0L
 )
 
+data class StudentKeyItem(
+    val rollNo: String = "",
+    val displayName: String = "",
+    val publicKeyBase64: String = ""
+)
+data class StudentKeysResponse(
+    val students: List<StudentKeyItem> = emptyList()
+)
+
 data class StudentAnalyticsItem(
     val rollNo: String,
     val displayName: String = "",
@@ -235,7 +250,35 @@ data class OfflineSessionDto(
     val topic: String = "",
     val durationMinutes: Int = 60,
     val endedAtMs: Long? = null,
-    val startedOffline: Boolean = true
+    val startedOffline: Boolean = true,
+    val scheduleId: String? = null
+)
+data class OfflineEndedSessionDto(
+    val sessionId: String,
+    val endedAtMs: Long
+)
+data class OfflineScanDto(
+    val localId: String,
+    val studentId: String,
+    val rollNo: String = studentId,
+    val sessionId: String,
+    val timeSlot: Long,
+    val nonce: String,
+    val qrHmac: String,
+    val bleTokenHex: String,
+    val bleRssi: Int? = null,
+    val scanTimestampMs: Long,
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val signatureBase64: String,
+    val isOffline: Boolean = true
+)
+data class OfflineScanResultDto(
+    val localId: String? = null,
+    val rollNo: String = "",
+    val status: String = "",
+    val reason: String = "",
+    val bleVerified: Boolean = false
 )
 data class OfflineManualMarkDto(
     val sessionId: String,
@@ -248,11 +291,14 @@ data class TeacherOfflineSyncRequest(
     val schedules: List<OfflineScheduleDto> = emptyList(),
     val enrollments: List<OfflineEnrollmentDto> = emptyList(),
     val sessions: List<OfflineSessionDto> = emptyList(),
-    val endedSessionIds: List<String> = emptyList(),
+    val endedSessionIds: List<OfflineEndedSessionDto> = emptyList(),
+    val offlineScans: List<OfflineScanDto> = emptyList(),
     val manualMarks: List<OfflineManualMarkDto> = emptyList()
 )
 data class TeacherOfflineSyncResponse(
-    val ok: Boolean = false
+    val ok: Boolean = false,
+    val scanResults: List<OfflineScanResultDto> = emptyList(),
+    val warnings: List<String> = emptyList()
 )
 
 data class AppLatestResponse(
@@ -285,6 +331,9 @@ interface AttendanceApi {
 
     @GET("/api/admin/students-overview")
     suspend fun getStudentsOverview(): StudentsOverviewResponse
+
+    @GET("/api/admin/student-keys")
+    suspend fun getStudentKeys(@Header("Authorization") authHeader: String): StudentKeysResponse
 
     @GET("/health")
     suspend fun getHealth(): HealthResponse
@@ -408,12 +457,36 @@ interface AttendanceApi {
 }
 
 object ApiClient {
+    private val studentSyncMutex = Mutex()
+    private const val CLOCK_PREFS = "attendlock_clock_prefs"
+
     fun getBaseUrl(context: Context): String {
         return "https://smartattendance-production-f3d0d029.up.railway.app"
     }
 
     fun getTeacherToken(context: Context): String {
         return "test-teacher-mode"
+    }
+
+    fun isValidatedOnline(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    fun cacheServerTime(context: Context, serverTimeMs: Long) {
+        if (serverTimeMs <= 0L) return
+        val offset = serverTimeMs - System.currentTimeMillis()
+        context.applicationContext.getSharedPreferences(CLOCK_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong("server_clock_offset_ms", offset)
+            .apply()
+    }
+
+    fun getClockOffsetMs(context: Context): Long {
+        return context.applicationContext.getSharedPreferences(CLOCK_PREFS, Context.MODE_PRIVATE)
+            .getLong("server_clock_offset_ms", 0L)
     }
 
     fun parseHttpError(e: retrofit2.HttpException): String {
@@ -432,30 +505,32 @@ object ApiClient {
             .create(AttendanceApi::class.java)
     }
 
-    suspend fun flushQueueNow(context: Context) {
-        val dao = AppDatabase.get(context).scanDao()
-        val pending = dao.getPending()
-        if (pending.isEmpty()) return
+    suspend fun flushQueueNow(context: Context, scheduleIfWaiting: Boolean = true): Boolean =
+        studentSyncMutex.withLock {
+            val dao = AppDatabase.get(context).scanDao()
+            val pending = dao.getPending()
+            if (pending.isEmpty()) return@withLock true
 
-        val api = create(context)
-        val response = api.syncScans(SyncBatchRequest(pending))
-        var hasWaitingTeacherSession = false
-        for (res in response.results) {
-            if (res.status == "SESSION_NOT_SYNCED_YET") {
-                dao.updateResult(
-                    res.localId,
-                    "QUEUED_OFFLINE",
-                    "Waiting for teacher to sync class..."
-                )
-                hasWaitingTeacherSession = true
-            } else {
-                dao.updateResult(res.localId, res.status, res.reason)
+            val api = create(context)
+            val response = api.syncScans(SyncBatchRequest(pending))
+            var hasWaitingTeacherSession = false
+            for (res in response.results) {
+                if (res.status == "SESSION_NOT_SYNCED_YET") {
+                    dao.updateResult(
+                        res.localId,
+                        "QUEUED_OFFLINE",
+                        "Waiting for teacher to sync class..."
+                    )
+                    hasWaitingTeacherSession = true
+                } else {
+                    dao.updateResult(res.localId, res.status, res.reason)
+                }
             }
+            if (hasWaitingTeacherSession && scheduleIfWaiting) {
+                scheduleBackgroundSync(context)
+            }
+            !hasWaitingTeacherSession
         }
-        if (hasWaitingTeacherSession) {
-            scheduleBackgroundSync(context)
-        }
-    }
 
     fun scheduleBackgroundSync(context: Context) {
         val constraints = Constraints.Builder()
@@ -463,10 +538,11 @@ object ApiClient {
             .build()
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
             .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             "attendance_offline_sync",
-            ExistingWorkPolicy.REPLACE,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
             request
         )
     }
@@ -474,18 +550,18 @@ object ApiClient {
 
 class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        var teacherOk = true
-        var studentOk = true
-        try {
-            teacherOk = TeacherOfflineStore.syncNow(applicationContext)
-        } catch (_: Exception) {
-            teacherOk = false
+        val teacherOk = try {
+            TeacherOfflineStore.syncNow(applicationContext)
+        } catch (e: Exception) {
+            Log.e("SyncWorker", "Teacher offline sync failed", e)
+            false
         }
-        try {
-            ApiClient.flushQueueNow(applicationContext)
-        } catch (_: Exception) {
-            studentOk = false
+        val studentOk = try {
+            ApiClient.flushQueueNow(applicationContext, scheduleIfWaiting = false)
+        } catch (e: Exception) {
+            Log.e("SyncWorker", "Student offline sync failed", e)
+            false
         }
-        return if (studentOk && teacherOk) Result.success() else Result.retry()
+        return if (teacherOk && studentOk) Result.success() else Result.retry()
     }
 }

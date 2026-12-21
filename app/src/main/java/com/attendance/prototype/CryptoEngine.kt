@@ -93,16 +93,16 @@ object CryptoEngine {
         return Base64.encodeToString(sig.sign(), Base64.NO_WRAP)
     }
 
-    fun computeHmacHex16(secret: String, message: String): String {
+    fun computeHmacHex16(secretHex: String, message: String): String {
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        mac.init(SecretKeySpec(OfflineReceipt.secretBytes(secretHex), "HmacSHA256"))
         val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(16)
     }
 
-    fun computeHmacBytes16(secret: String, message: String): ByteArray {
+    fun computeHmacBytes16(secretHex: String, message: String): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        mac.init(SecretKeySpec(OfflineReceipt.secretBytes(secretHex), "HmacSHA256"))
         return mac.doFinal(message.toByteArray(Charsets.UTF_8)).copyOfRange(0, 16)
     }
 }

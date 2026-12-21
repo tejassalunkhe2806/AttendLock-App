@@ -24,7 +24,12 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Bitmap
 import android.graphics.Typeface
+import android.net.NetworkRequest
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -97,25 +102,40 @@ class StudentActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var studentNetRegistered = false
     private val studentNetworkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
+        private fun onValidatedOnline() {
             mainHandler.post {
                 updateReadinessChips()
                 lifecycleScope.launch {
+                    syncServerClock()
+                    syncDeviceBindingWithServer()
                     val dao = AppDatabase.get(this@StudentActivity).scanDao()
                     if (dao.getPending().isNotEmpty()) {
                         try {
-                            ApiClient.flushQueueNow(this@StudentActivity)
-                        } catch (_: Exception) {}
+                            val settled = ApiClient.flushQueueNow(this@StudentActivity, scheduleIfWaiting = false)
+                            if (!settled) ApiClient.scheduleBackgroundSync(this@StudentActivity)
+                        } catch (e: Exception) {
+                            android.util.Log.w("StudentActivity", "Reconnect flush failed: ${e.message}")
+                            ApiClient.scheduleBackgroundSync(this@StudentActivity)
+                        }
                     }
                     reloadLocalScans()
                     loadMyAttendance()
                 }
             }
         }
+        override fun onAvailable(network: Network) {
+            if (isOnline()) onValidatedOnline()
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                onValidatedOnline()
+            }
+        }
         override fun onLost(network: Network) {
             mainHandler.post { updateReadinessChips() }
         }
     }
+
     private val time12Formatter = SimpleDateFormat("h:mm a", Locale.getDefault())
     private val markedSessionIds = mutableSetOf<String>()
 
@@ -177,6 +197,7 @@ class StudentActivity : AppCompatActivity() {
         loadCachedAttendanceFromPrefs()
         lifecycleScope.launch {
             reloadLocalScans()
+            syncServerClock()
             syncDeviceBindingWithServer()
             reloadLocalScans()
             loadMyAttendance()
@@ -187,8 +208,12 @@ class StudentActivity : AppCompatActivity() {
         super.onResume()
         if (!studentNetRegistered) {
             try {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    .build()
                 (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                    .registerDefaultNetworkCallback(studentNetworkCallback)
+                    .registerNetworkCallback(req, studentNetworkCallback)
                 studentNetRegistered = true
             } catch (_: Exception) {}
         }
@@ -196,17 +221,24 @@ class StudentActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(proximityTicker)
         mainHandler.post(proximityTicker)
         lifecycleScope.launch {
+            if (isOnline()) {
+                syncServerClock()
+                syncDeviceBindingWithServer()
+            }
             val dao = AppDatabase.get(this@StudentActivity).scanDao()
             if (dao.getPending().isNotEmpty() && isOnline()) {
                 try {
-                    ApiClient.flushQueueNow(this@StudentActivity)
-                } catch (_: Exception) {}
+                    val settled = ApiClient.flushQueueNow(this@StudentActivity, scheduleIfWaiting = false)
+                    if (!settled) ApiClient.scheduleBackgroundSync(this@StudentActivity)
+                } catch (e: Exception) {
+                    android.util.Log.w("StudentActivity", "Resume flush failed: ${e.message}")
+                    ApiClient.scheduleBackgroundSync(this@StudentActivity)
+                }
             }
             reloadLocalScans()
             loadMyAttendance()
         }
     }
-
     override fun onPause() {
         if (studentNetRegistered) {
             try {
@@ -613,6 +645,7 @@ class StudentActivity : AppCompatActivity() {
         val p = ThemeHelper.palette(this)
         val courseLabel = extractCourseLabel(scan.sessionId)
         val timeLabel = time12Formatter.format(Date(scan.scanTimestampMs)).lowercase(Locale.getDefault())
+        val reasonNote = if (scan.reason.isNotBlank()) " (${scan.reason})" else ""
 
         data class CardStyle(val bg: String, val border: String, val accent: Int, val headline: String, val body: String)
 
@@ -626,9 +659,9 @@ class StudentActivity : AppCompatActivity() {
             )
             "FLAGGED", "OFFLINE_FLAGGED" -> {
                 val msg = if (scan.status == "OFFLINE_FLAGGED") {
-                    "Marked, waiting for teacher review. Your scan was recorded offline and synced later."
+                    "Marked, waiting for teacher review. Your scan was recorded offline and synced later$reasonNote."
                 } else {
-                    "Marked, waiting for teacher review. Your phone didn't detect the classroom Bluetooth. Turn on Bluetooth and Location, then scan again."
+                    "Marked, waiting for teacher review. Your phone didn't detect the classroom Bluetooth$reasonNote. Turn on Bluetooth and Location, then scan again."
                 }
                 CardStyle(
                     bg = if (p.isDark) "#2B2110" else "#FFFBEB",
@@ -657,13 +690,28 @@ class StudentActivity : AppCompatActivity() {
                     body = plainReason
                 )
             }
-            else -> CardStyle(
-                bg = if (p.isDark) "#161E2E" else "#F1F5F9",
-                border = if (p.isDark) "#2A364F" else "#CBD5E1",
-                accent = p.textSecondary,
-                headline = "Saved offline.",
-                body = "It will sync when you're online."
-            )
+            else -> if (scan.bleTokenHex.isNotEmpty()) {
+                val sentNote = if (isDirectSent(scan.sessionId)) {
+                    "Sent directly to teacher's phone ✓ · Auto-syncs when online."
+                } else {
+                    "Classroom Bluetooth captured · Tap Show proof QR if teacher needs it now, or wait for auto-sync."
+                }
+                CardStyle(
+                    bg = if (p.isDark) "#0F291E" else "#ECFDF5",
+                    border = if (p.isDark) "#1E4D38" else "#A7F3D0",
+                    accent = p.green,
+                    headline = "Verified offline · Pending auto-sync",
+                    body = "$courseLabel · Checked in at $timeLabel. $sentNote"
+                )
+            } else {
+                CardStyle(
+                    bg = if (p.isDark) "#161E2E" else "#F1F5F9",
+                    border = if (p.isDark) "#2A364F" else "#CBD5E1",
+                    accent = p.textSecondary,
+                    headline = "Saved offline.",
+                    body = "No classroom Bluetooth detected yet$reasonNote. Turn on Bluetooth and Location and scan again, or wait for auto-sync."
+                )
+            }
         }
 
         val card = LinearLayout(this).apply {
@@ -688,6 +736,28 @@ class StudentActivity : AppCompatActivity() {
             setTextColor(p.textPrimary)
             setPadding(0, dp(4), 0, dp(8))
         }
+        card.addView(headTv)
+        card.addView(bodyTv)
+
+        val showProofBtn = scan.status == "QUEUED_OFFLINE" ||
+            (scan.status in setOf("FLAGGED", "OFFLINE_FLAGGED") && scan.bleTokenHex.isNotEmpty())
+        if (showProofBtn) {
+            val proofBtn = TextView(this).apply {
+                text = "Show proof QR"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = ThemeHelper.primaryBtnBg(this@StudentActivity, 10)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(44)
+                ).apply { bottomMargin = dp(8) }
+                setOnClickListener { openProofQrDialog(scan) }
+            }
+            card.addView(proofBtn)
+        }
+
         val detailsToggle = TextView(this).apply {
             text = if (detailsExpanded) "Details ▴" else "Details ▾"
             textSize = 12f
@@ -703,7 +773,7 @@ class StudentActivity : AppCompatActivity() {
             } else {
                 "Not detected"
             }
-            text = "Course: $courseLabel\nSession ID: ${scan.sessionId}\nTime: $timeLabel\nClassroom Bluetooth: $bleNote\nReceipt hash: $hash"
+            text = "Course: $courseLabel\nSession ID: ${scan.sessionId}\nTime: $timeLabel\nClassroom Bluetooth: $bleNote\nNote: ${scan.reason}\nReceipt hash: $hash"
             textSize = 12f
             setTextColor(p.textSecondary)
             setTextIsSelectable(true)
@@ -716,13 +786,10 @@ class StudentActivity : AppCompatActivity() {
             detailsBox.visibility = if (detailsExpanded) View.VISIBLE else View.GONE
         }
 
-        card.addView(headTv)
-        card.addView(bodyTv)
         card.addView(detailsToggle)
         card.addView(detailsBox)
         return card
     }
-
     private fun buildCleanCheckInRow(item: ScanEntity, showDivider: Boolean): View {
         val p = ThemeHelper.palette(this)
         val wrap = LinearLayout(this).apply {
@@ -749,10 +816,11 @@ class StudentActivity : AppCompatActivity() {
             setTextColor(p.textPrimary)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val (badgeLabel, badgeColor) = when (item.status) {
-            "VERIFIED", "ALREADY_MARKED" -> "Present" to p.green
-            "FLAGGED", "OFFLINE_FLAGGED" -> "Needs review" to p.amber
-            "REJECTED" -> "Rejected" to p.red
+        val (badgeLabel, badgeColor) = when {
+            item.status in setOf("VERIFIED", "ALREADY_MARKED") -> "Present" to p.green
+            item.status == "QUEUED_OFFLINE" && item.bleTokenHex.isNotEmpty() -> "Verified (offline)" to p.green
+            item.status in setOf("FLAGGED", "OFFLINE_FLAGGED") -> "Needs review" to p.amber
+            item.status == "REJECTED" -> "Rejected" to p.red
             else -> "Saved offline" to p.textSecondary
         }
         val badgeTv = TextView(this).apply {
@@ -1309,90 +1377,250 @@ class StudentActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    @SuppressLint("MissingPermission")
     private fun handleScannedQr(scanned: ScannedQr) {
         val prefs = getSharedPreferences("attendlock_student", MODE_PRIVATE)
-        val studentId = prefs.getString("student_id", null) ?: return
+        val studentId = prefs.getString("student_id", null)?.trim()?.uppercase() ?: return
+        val (bleTokenHex, bleRssi, teacherDevice) = bleScanner.getFreshBleCapture(25_000L)
 
-        if (markedSessionIds.contains(scanned.sessionId)) {
-            lifecycleScope.launch {
-                val existing = AppDatabase.get(this@StudentActivity).scanDao().getBySession(scanned.sessionId)
-                if (existing != null) {
-                    latestScan = existing
-                    renderCurrentTab()
-                }
-            }
+        val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasLoc) {
+            processCapturedScan(scanned, studentId, bleTokenHex, bleRssi, teacherDevice, 0.0, 0.0)
             return
         }
+        try {
+            val fused = LocationServices.getFusedLocationProviderClient(this)
+            fused.lastLocation.addOnCompleteListener { task ->
+                val loc = if (task.isSuccessful) task.result else null
+                processCapturedScan(
+                    scanned, studentId, bleTokenHex, bleRssi, teacherDevice,
+                    loc?.latitude ?: 0.0, loc?.longitude ?: 0.0
+                )
+            }
+        } catch (_: Throwable) {
+            processCapturedScan(scanned, studentId, bleTokenHex, bleRssi, teacherDevice, 0.0, 0.0)
+        }
+    }
 
-        val (bleTokenHex, bleRssi) = bleScanner.getFreshBleHex(25_000L)
-        val fused = LocationServices.getFusedLocationProviderClient(this)
+    private fun processCapturedScan(
+        scanned: ScannedQr,
+        studentId: String,
+        bleTokenHex: String,
+        bleRssi: Int?,
+        teacherDevice: android.bluetooth.BluetoothDevice?,
+        lat: Double,
+        lng: Double
+    ) {
+        val cleanBle = bleTokenHex.trim().lowercase()
+        val scanTs = System.currentTimeMillis() + ApiClient.getClockOffsetMs(this)
+        val isOffline = !isOnline()
 
-        fused.lastLocation.addOnCompleteListener { task ->
-            val loc = if (task.isSuccessful) task.result else null
-            val lat = loc?.latitude ?: 0.0
-            val lng = loc?.longitude ?: 0.0
-            val scanTs = System.currentTimeMillis()
-            val isOffline = !isOnline()
+        val canonical = "${scanned.sessionId}|$studentId|${scanned.timeSlot}|$scanTs|$cleanBle|$isOffline"
+        val signature = CryptoEngine.signWithDeviceKey(canonical)
+        val hash = shortReceiptHash(signature)
 
-            val canonical = "${scanned.sessionId}|$studentId|${scanned.timeSlot}|$scanTs|$bleTokenHex|$isOffline"
-            val signature = CryptoEngine.signWithDeviceKey(canonical)
-            val hash = shortReceiptHash(signature)
+        lifecycleScope.launch {
+            val dao = AppDatabase.get(this@StudentActivity).scanDao()
+            val existing = dao.getBySession(scanned.sessionId)
+            val canReplace = existing == null ||
+                existing.status == "REJECTED" ||
+                existing.status == "FLAGGED" ||
+                existing.status == "OFFLINE_FLAGGED" ||
+                (existing.status == "QUEUED_OFFLINE" && existing.bleTokenHex.isEmpty() && cleanBle.isNotEmpty())
 
-            lifecycleScope.launch {
-                val dao = AppDatabase.get(this@StudentActivity).scanDao()
-                val existing = dao.getBySession(scanned.sessionId)
-                if (existing != null && existing.status != "REJECTED") {
-                    markedSessionIds.add(scanned.sessionId)
+            if (!canReplace && existing != null) {
+                latestScan = existing
+                reloadLocalScans()
+                return@launch
+            }
+            if (existing != null) {
+                if (existing.status != "REJECTED" && cleanBle.isEmpty()) {
                     latestScan = existing
                     reloadLocalScans()
                     return@launch
                 }
-                if (existing != null && existing.status == "REJECTED") {
-                    dao.deleteBySession(scanned.sessionId)
-                }
+                dao.deleteBySession(scanned.sessionId)
+                clearDirectSent(scanned.sessionId)
+            }
 
-                val initialScan = ScanEntity(
-                    studentId = studentId,
-                    sessionId = scanned.sessionId,
-                    courseCode = extractCourseLabel(scanned.sessionId),
-                    timeSlot = scanned.timeSlot,
-                    nonce = scanned.nonce,
-                    qrHmac = scanned.qrHmac,
-                    bleTokenHex = bleTokenHex,
-                    bleRssi = bleRssi,
-                    scanTimestampMs = scanTs,
-                    latitude = lat,
-                    longitude = lng,
-                    signatureBase64 = signature,
-                    isOffline = isOffline,
-                    receiptHash = hash
-                )
-                dao.insert(initialScan)
-                vibrateOnScan()
+            val initialReason = if (cleanBle.isNotEmpty()) {
+                "BLE captured offline — pending auto-sync"
+            } else {
+                "Waiting for internet (no BLE beacon detected)"
+            }
+            val initialScan = ScanEntity(
+                studentId = studentId,
+                sessionId = scanned.sessionId,
+                courseCode = extractCourseLabel(scanned.sessionId),
+                timeSlot = scanned.timeSlot,
+                nonce = scanned.nonce,
+                qrHmac = scanned.qrHmac,
+                bleTokenHex = cleanBle,
+                bleRssi = bleRssi,
+                scanTimestampMs = scanTs,
+                latitude = lat,
+                longitude = lng,
+                signatureBase64 = signature,
+                isOffline = isOffline,
+                reason = initialReason,
+                receiptHash = hash
+            )
+            dao.insert(initialScan)
+            vibrateOnScan()
 
-                latestScan = dao.getBySession(scanned.sessionId) ?: initialScan
-                reloadLocalScans()
+            val savedScan = dao.getBySession(scanned.sessionId) ?: initialScan
+            latestScan = savedScan
+            reloadLocalScans()
 
+            var needsDirectSend = isOffline
+            if (!isOffline) {
                 try {
-                    ApiClient.flushQueueNow(this@StudentActivity)
+                    val settled = ApiClient.flushQueueNow(this@StudentActivity, scheduleIfWaiting = false)
                     val synced = dao.getBySession(scanned.sessionId)
                     if (synced != null) {
                         latestScan = synced
-                        if (synced.status in setOf("VERIFIED", "FLAGGED", "OFFLINE_FLAGGED", "ALREADY_MARKED")) {
+                        if (synced.status in setOf("VERIFIED", "ALREADY_MARKED")) {
                             markedSessionIds.add(scanned.sessionId)
                         }
                     }
+                    if (!settled) {
+                        ApiClient.scheduleBackgroundSync(this@StudentActivity)
+                        needsDirectSend = true
+                    }
                     loadMyAttendance()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    android.util.Log.w("StudentActivity", "Immediate sync failed: ${e.message}")
                     ApiClient.scheduleBackgroundSync(this@StudentActivity)
-                    markedSessionIds.add(scanned.sessionId)
+                    needsDirectSend = true
                 }
-                reloadLocalScans()
+            } else {
+                ApiClient.scheduleBackgroundSync(this@StudentActivity)
             }
+
+            if (needsDirectSend && cleanBle.isNotEmpty() && teacherDevice != null) {
+                val sent = StudentReceiptGattClient.sendReceipt(
+                    this@StudentActivity,
+                    teacherDevice,
+                    OfflineReceipt.format(savedScan)
+                )
+                if (sent) {
+                    markDirectSent(scanned.sessionId)
+                } else {
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@StudentActivity,
+                            "Saved offline — tap Show proof QR if teacher needs it now",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+            reloadLocalScans()
         }
     }
 
+    private fun isDirectSent(sessionId: String): Boolean {
+        return getSharedPreferences("attendlock_student", MODE_PRIVATE)
+            .getStringSet("direct_sent_sessions", emptySet())
+            ?.contains(sessionId) == true
+    }
+
+    private fun markDirectSent(sessionId: String) {
+        val prefs = getSharedPreferences("attendlock_student", MODE_PRIVATE)
+        val set = prefs.getStringSet("direct_sent_sessions", emptySet())?.toMutableSet() ?: mutableSetOf()
+        set.add(sessionId)
+        prefs.edit().putStringSet("direct_sent_sessions", set).apply()
+    }
+
+    private fun clearDirectSent(sessionId: String) {
+        val prefs = getSharedPreferences("attendlock_student", MODE_PRIVATE)
+        val set = prefs.getStringSet("direct_sent_sessions", emptySet())?.toMutableSet() ?: return
+        if (set.remove(sessionId)) {
+            prefs.edit().putStringSet("direct_sent_sessions", set).apply()
+        }
+    }
+
+    private suspend fun syncServerClock() {
+        try {
+            val h = ApiClient.create(this).getHealth()
+            if (h.serverTimeMs > 0L) {
+                ApiClient.cacheServerTime(this, h.serverTimeMs)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("StudentActivity", "Clock sync skipped: ${e.message}")
+        }
+    }
+
+    private fun openProofQrDialog(scan: ScanEntity) {
+        val receipt = OfflineReceipt.format(scan)
+        val hints = mapOf(EncodeHintType.MARGIN to 1)
+        val matrix = QRCodeWriter().encode(receipt, BarcodeFormat.QR_CODE, 720, 720, hints)
+        val bmp = Bitmap.createBitmap(720, 720, Bitmap.Config.RGB_565)
+        for (x in 0 until 720) {
+            for (y in 0 until 720) {
+                bmp.setPixel(x, y, if (matrix[x, y]) Color.BLACK else Color.WHITE)
+            }
+        }
+
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        dialog.window?.attributes = dialog.window?.attributes?.apply { screenBrightness = 1.0f }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0B1220"))
+            setPadding(dp(20), dp(32), dp(20), dp(32))
+        }
+        val title = TextView(this).apply {
+            text = "Offline proof QR"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        }
+        val sub = TextView(this).apply {
+            text = "${extractCourseLabel(scan.sessionId)} · ${scan.studentId}"
+            textSize = 14f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(16))
+        }
+        val whiteBox = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+        }
+        whiteBox.addView(ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(290), dp(290))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(bmp)
+        })
+        val hint = TextView(this).apply {
+            text = "Ask your teacher to tap Scan proof QR"
+            textSize = 14f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, dp(24))
+        }
+        val closeBtn = TextView(this).apply {
+            text = "Close"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = ThemeHelper.primaryBtnBg(this@StudentActivity, 14)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
+            setOnClickListener { dialog.dismiss() }
+        }
+        root.addView(title)
+        root.addView(sub)
+        root.addView(whiteBox)
+        root.addView(hint)
+        root.addView(closeBtn)
+        dialog.setContentView(root)
+        dialog.show()
+    }
     // ========================================================================
     // TAB 2: MY ATTENDANCE (PER-COURSE % + 75% MARKER)
     // ========================================================================
@@ -2030,9 +2258,5 @@ class StudentActivity : AppCompatActivity() {
         bleScanner.start()
     }
 
-    private fun isOnline(): Boolean {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
+    private fun isOnline(): Boolean = ApiClient.isValidatedOnline(this)
 }

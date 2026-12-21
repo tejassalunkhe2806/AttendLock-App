@@ -1,14 +1,16 @@
 package com.attendance.prototype
 
 import android.content.Context
+import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 data class CachedActiveSession(
     val sessionId: String,
@@ -22,11 +24,10 @@ object TeacherOfflineStore {
     private const val PREFS_NAME = "attendlock_teacher_offline"
     private val gson = Gson()
     private val syncMutex = Mutex()
+    private val queueLock = Any()
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    // --- Read / Write Cached Server Snapshots ---
 
     fun saveSchedule(context: Context, schedule: ScheduleResponse) {
         prefs(context).edit().putString("cached_schedule", gson.toJson(schedule)).apply()
@@ -67,6 +68,32 @@ object TeacherOfflineStore {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    fun saveStudentKeys(context: Context, keys: List<StudentKeyItem>) {
+        prefs(context).edit().putString("cached_student_keys", gson.toJson(keys)).apply()
+    }
+
+    fun getStudentKeyMap(context: Context): Map<String, StudentKeyItem> {
+        val raw = prefs(context).getString("cached_student_keys", null) ?: return emptyMap()
+        return try {
+            val type = object : TypeToken<List<StudentKeyItem>>() {}.type
+            val list = gson.fromJson<List<StudentKeyItem>>(raw, type) ?: emptyList()
+            list.filter { it.rollNo.isNotBlank() && it.publicKeyBase64.isNotBlank() }
+                .associateBy { it.rollNo.trim().uppercase() }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveLatestApkUrl(context: Context, url: String) {
+        if (url.isNotBlank()) {
+            prefs(context).edit().putString("cached_apk_url", url.trim()).apply()
+        }
+    }
+
+    fun getLatestApkUrl(context: Context): String {
+        return prefs(context).getString("cached_apk_url", "")?.trim().orEmpty()
     }
 
     fun saveCourseAnalytics(context: Context, courseCode: String, analytics: CourseAnalyticsResponse) {
@@ -125,8 +152,6 @@ object TeacherOfflineStore {
         prefs(context).edit().putLong("last_sync_ms", System.currentTimeMillis()).apply()
     }
 
-    // --- Offline Sync Queues ---
-
     private inline fun <reified T> readQueue(context: Context, key: String): MutableList<T> {
         val raw = prefs(context).getString(key, null) ?: return mutableListOf()
         return try {
@@ -137,25 +162,53 @@ object TeacherOfflineStore {
         }
     }
 
+    private fun readEndedQueue(context: Context): MutableList<OfflineEndedSessionDto> {
+        val raw = prefs(context).getString("q_ended", null) ?: return mutableListOf()
+        val out = mutableListOf<OfflineEndedSessionDto>()
+        try {
+            val arr = JsonParser.parseString(raw).asJsonArray
+            for (el in arr) {
+                if (el.isJsonPrimitive) {
+                    val sid = el.asString.trim()
+                    if (sid.isNotEmpty()) out.add(OfflineEndedSessionDto(sid, System.currentTimeMillis()))
+                } else if (el.isJsonObject) {
+                    val obj = el.asJsonObject
+                    val sid = obj.get("sessionId")?.asString?.trim().orEmpty()
+                    val ts = obj.get("endedAtMs")?.asLong ?: System.currentTimeMillis()
+                    if (sid.isNotEmpty()) out.add(OfflineEndedSessionDto(sid, ts))
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
     private fun <T> writeQueue(context: Context, key: String, items: List<T>) {
         prefs(context).edit().putString(key, gson.toJson(items)).apply()
     }
 
-    fun pendingSyncCount(context: Context): Int {
-        return readQueue<OfflineCourseDto>(context, "q_courses").size +
+    fun pendingSyncCount(context: Context): Int = synchronized(queueLock) {
+        readQueue<OfflineCourseDto>(context, "q_courses").size +
             readQueue<OfflineScheduleDto>(context, "q_schedules").size +
             readQueue<OfflineEnrollmentDto>(context, "q_enrollments").size +
             readQueue<OfflineSessionDto>(context, "q_sessions").size +
-            readQueue<String>(context, "q_ended").size +
+            readEndedQueue(context).size +
+            readQueue<OfflineScanDto>(context, "q_scans").size +
             readQueue<OfflineManualMarkDto>(context, "q_marks").size
     }
 
-    fun isSessionQueuedOffline(context: Context, sessionId: String): Boolean {
-        return readQueue<OfflineSessionDto>(context, "q_sessions").any { it.sessionId == sessionId }
+    fun isSessionQueuedOffline(context: Context, sessionId: String): Boolean = synchronized(queueLock) {
+        readQueue<OfflineSessionDto>(context, "q_sessions").any { it.sessionId == sessionId }
     }
 
-    fun queuedManualMarkRolls(context: Context, sessionId: String): Set<String> {
-        return readQueue<OfflineManualMarkDto>(context, "q_marks")
+    fun queuedManualMarkRolls(context: Context, sessionId: String): Set<String> = synchronized(queueLock) {
+        readQueue<OfflineManualMarkDto>(context, "q_marks")
+            .filter { it.sessionId == sessionId }
+            .map { it.rollNo.trim().uppercase() }
+            .toSet()
+    }
+
+    fun queuedOfflineScanRolls(context: Context, sessionId: String): Set<String> = synchronized(queueLock) {
+        readQueue<OfflineScanDto>(context, "q_scans")
             .filter { it.sessionId == sessionId }
             .map { it.rollNo.trim().uppercase() }
             .toSet()
@@ -169,7 +222,6 @@ object TeacherOfflineStore {
             .filter { it.isNotEmpty() }
             .distinct()
 
-        // Update local cached courses list immediately
         val currentCourses = getCourses(context).toMutableList()
         val idx = currentCourses.indexOfFirst { it.courseCode.equals(code, ignoreCase = true) }
         if (idx >= 0) {
@@ -184,20 +236,21 @@ object TeacherOfflineStore {
         }
         saveCourses(context, currentCourses)
 
-        // Enqueue for server sync
-        val qCourses = readQueue<OfflineCourseDto>(context, "q_courses")
-        qCourses.removeAll { it.courseCode.equals(code, ignoreCase = true) }
-        qCourses.add(OfflineCourseDto(code, name))
-        writeQueue(context, "q_courses", qCourses)
+        synchronized(queueLock) {
+            val qCourses = readQueue<OfflineCourseDto>(context, "q_courses")
+            qCourses.removeAll { it.courseCode.equals(code, ignoreCase = true) }
+            qCourses.add(OfflineCourseDto(code, name))
+            writeQueue(context, "q_courses", qCourses)
 
-        if (rolls.isNotEmpty()) {
-            val qEnroll = readQueue<OfflineEnrollmentDto>(context, "q_enrollments")
-            for (r in rolls) {
-                if (qEnroll.none { it.courseCode == code && it.rollNo == r }) {
-                    qEnroll.add(OfflineEnrollmentDto(code, r))
+            if (rolls.isNotEmpty()) {
+                val qEnroll = readQueue<OfflineEnrollmentDto>(context, "q_enrollments")
+                for (r in rolls) {
+                    if (qEnroll.none { it.courseCode == code && it.rollNo == r }) {
+                        qEnroll.add(OfflineEnrollmentDto(code, r))
+                    }
                 }
+                writeQueue(context, "q_enrollments", qEnroll)
             }
-            writeQueue(context, "q_enrollments", qEnroll)
         }
         ApiClient.scheduleBackgroundSync(context)
     }
@@ -205,7 +258,8 @@ object TeacherOfflineStore {
     fun recordOfflineSchedule(context: Context, req: CreateScheduleRequest) {
         val code = req.courseCode.trim().uppercase()
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val localSchedId = "offline_sched_${System.currentTimeMillis()}"
+        val nowMs = System.currentTimeMillis()
+        val localSchedId = "offline_sched_${nowMs}"
         val localItem = ScheduledClassItem(
             scheduleId = localSchedId,
             courseCode = code,
@@ -227,7 +281,11 @@ object TeacherOfflineStore {
         try {
             SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(req.classDate)?.let { cal.time = it }
         } catch (_: Exception) {}
-        val dow = if (req.daysOfWeek.isNotEmpty()) req.daysOfWeek.first() else ((cal.get(Calendar.DAY_OF_WEEK) + 5) % 7) + 1
+        val daysToSave = if (req.daysOfWeek.isNotEmpty()) {
+            req.daysOfWeek.distinct()
+        } else {
+            listOf(((cal.get(Calendar.DAY_OF_WEEK) + 5) % 7) + 1)
+        }
         val endTimeStr = try {
             val tFmt = SimpleDateFormat("HH:mm", Locale.US)
             val tCal = Calendar.getInstance()
@@ -235,20 +293,26 @@ object TeacherOfflineStore {
             tCal.add(Calendar.MINUTE, req.durationMinutes.coerceAtLeast(1))
             tFmt.format(tCal.time)
         } catch (_: Exception) { req.startTime }
-        val qSched = readQueue<OfflineScheduleDto>(context, "q_schedules")
-        qSched.add(
-            OfflineScheduleDto(
-                scheduleId = localSchedId,
-                courseCode = code,
-                dayOfWeek = dow,
-                startTime = req.startTime,
-                endTime = endTimeStr,
-                classDate = req.classDate,
-                topic = req.topic.trim(),
-                durationMinutes = req.durationMinutes
-            )
-        )
-        writeQueue(context, "q_schedules", qSched)
+
+        synchronized(queueLock) {
+            val qSched = readQueue<OfflineScheduleDto>(context, "q_schedules")
+            daysToSave.forEachIndexed { idx, dow ->
+                val sid = if (idx == 0) localSchedId else "${localSchedId}_d$idx"
+                qSched.add(
+                    OfflineScheduleDto(
+                        scheduleId = sid,
+                        courseCode = code,
+                        dayOfWeek = dow,
+                        startTime = req.startTime,
+                        endTime = endTimeStr,
+                        classDate = req.classDate,
+                        topic = req.topic.trim(),
+                        durationMinutes = req.durationMinutes
+                    )
+                )
+            }
+            writeQueue(context, "q_schedules", qSched)
+        }
         ApiClient.scheduleBackgroundSync(context)
     }
 
@@ -270,7 +334,6 @@ object TeacherOfflineStore {
         )
         saveRoster(context, sessionId, emptyList())
 
-        // Ensure course exists in local courses cache so Reports/Roster work offline
         val courses = getCourses(context).toMutableList()
         if (courses.none { it.courseCode.equals(code, ignoreCase = true) }) {
             courses.add(CourseItem(code, code, 0, emptyList()))
@@ -288,22 +351,76 @@ object TeacherOfflineStore {
             )
         }
 
-        val qSessions = readQueue<OfflineSessionDto>(context, "q_sessions")
-        qSessions.removeAll { it.sessionId == sessionId }
-        qSessions.add(
-            OfflineSessionDto(
-                sessionId = sessionId,
-                courseCode = code,
-                secretHex = secretHex,
-                mode = "offline",
-                createdAtMs = startedAtMs,
-                active = true,
-                roomLat = lat,
-                roomLng = lng
+        synchronized(queueLock) {
+            val qSessions = readQueue<OfflineSessionDto>(context, "q_sessions")
+            qSessions.removeAll { it.sessionId == sessionId }
+            qSessions.add(
+                OfflineSessionDto(
+                    sessionId = sessionId,
+                    courseCode = code,
+                    secretHex = secretHex,
+                    mode = "offline",
+                    createdAtMs = startedAtMs,
+                    active = true,
+                    roomLat = lat,
+                    roomLng = lng,
+                    scheduleId = scheduleId
+                )
             )
-        )
-        writeQueue(context, "q_sessions", qSessions)
+            writeQueue(context, "q_sessions", qSessions)
+        }
         ApiClient.scheduleBackgroundSync(context)
+    }
+
+    fun recordOfflineScan(
+        context: Context,
+        scan: OfflineScanDto,
+        displayName: String = "",
+        bleVerifiedLocal: Boolean = false,
+        keyPending: Boolean = false
+    ): List<RosterRecord> {
+        val cleanRoll = scan.rollNo.trim().uppercase()
+        val roster = getRoster(context, scan.sessionId).toMutableList()
+        val flags = buildList {
+            add("OFFLINE_LOCAL")
+            if (keyPending) add("KEY_PENDING")
+        }
+        val rec = RosterRecord(
+            studentId = cleanRoll,
+            displayName = displayName,
+            status = if (bleVerifiedLocal) "VERIFIED" else "FLAGGED",
+            flags = flags,
+            bleVerified = bleVerifiedLocal,
+            scanTimestampMs = scan.scanTimestampMs
+        )
+        val idx = roster.indexOfFirst { it.studentId.equals(cleanRoll, ignoreCase = true) }
+        if (idx >= 0) {
+            val old = roster[idx]
+            if (!old.bleVerified || bleVerifiedLocal) {
+                roster[idx] = rec
+            }
+        } else {
+            roster.add(rec)
+        }
+        saveRoster(context, scan.sessionId, roster)
+
+        synchronized(queueLock) {
+            val qScans = readQueue<OfflineScanDto>(context, "q_scans")
+            val existingIdx = qScans.indexOfFirst {
+                it.sessionId == scan.sessionId && it.rollNo.equals(cleanRoll, ignoreCase = true)
+            }
+            if (existingIdx >= 0) {
+                val prev = qScans[existingIdx]
+                if (prev.bleTokenHex.isEmpty() || scan.bleTokenHex.isNotEmpty()) {
+                    qScans[existingIdx] = scan
+                }
+            } else {
+                qScans.add(scan)
+            }
+            writeQueue(context, "q_scans", qScans)
+        }
+        ApiClient.scheduleBackgroundSync(context)
+        return roster
     }
 
     fun recordOfflineManualMark(
@@ -327,12 +444,26 @@ object TeacherOfflineStore {
         if (idx >= 0) roster[idx] = rec else roster.add(rec)
         saveRoster(context, sessionId, roster)
 
-        val qMarks = readQueue<OfflineManualMarkDto>(context, "q_marks")
-        qMarks.removeAll { it.sessionId == sessionId && it.rollNo == cleanRoll }
-        qMarks.add(OfflineManualMarkDto(sessionId, cleanRoll, nowMs, reason))
-        writeQueue(context, "q_marks", qMarks)
+        synchronized(queueLock) {
+            val qMarks = readQueue<OfflineManualMarkDto>(context, "q_marks")
+            qMarks.removeAll { it.sessionId == sessionId && it.rollNo == cleanRoll }
+            qMarks.add(OfflineManualMarkDto(sessionId, cleanRoll, nowMs, reason))
+            writeQueue(context, "q_marks", qMarks)
+        }
         ApiClient.scheduleBackgroundSync(context)
         return roster
+    }
+
+    fun markSessionEndedIfQueued(context: Context, sessionId: String) {
+        val endedAtMs = System.currentTimeMillis()
+        synchronized(queueLock) {
+            val qSessions = readQueue<OfflineSessionDto>(context, "q_sessions")
+            val sIdx = qSessions.indexOfFirst { it.sessionId == sessionId }
+            if (sIdx >= 0) {
+                qSessions[sIdx] = qSessions[sIdx].copy(active = false, endedAtMs = endedAtMs)
+                writeQueue(context, "q_sessions", qSessions)
+            }
+        }
     }
 
     fun recordOfflineSessionEnd(context: Context, sessionId: String) {
@@ -341,7 +472,6 @@ object TeacherOfflineStore {
         }
         saveActiveSession(context, null)
 
-        // Update any matching scheduled item locally
         val cur = getSchedule(context)
         saveSchedule(
             context,
@@ -352,30 +482,43 @@ object TeacherOfflineStore {
         )
 
         val endedAtMs = System.currentTimeMillis()
-        val qSessions = readQueue<OfflineSessionDto>(context, "q_sessions")
-        val sIdx = qSessions.indexOfFirst { it.sessionId == sessionId }
-        if (sIdx >= 0) {
-            qSessions[sIdx] = qSessions[sIdx].copy(active = false, endedAtMs = endedAtMs)
-            writeQueue(context, "q_sessions", qSessions)
-        }
-        val qEnded = readQueue<String>(context, "q_ended")
-        if (!qEnded.contains(sessionId)) {
-            qEnded.add(sessionId)
-            writeQueue(context, "q_ended", qEnded)
+        synchronized(queueLock) {
+            val qSessions = readQueue<OfflineSessionDto>(context, "q_sessions")
+            val sIdx = qSessions.indexOfFirst { it.sessionId == sessionId }
+            if (sIdx >= 0) {
+                qSessions[sIdx] = qSessions[sIdx].copy(active = false, endedAtMs = endedAtMs)
+                writeQueue(context, "q_sessions", qSessions)
+            }
+            val qEnded = readEndedQueue(context)
+            if (qEnded.none { it.sessionId == sessionId }) {
+                qEnded.add(OfflineEndedSessionDto(sessionId, endedAtMs))
+                writeQueue(context, "q_ended", qEnded)
+            }
         }
         ApiClient.scheduleBackgroundSync(context)
     }
 
     suspend fun syncNow(context: Context): Boolean = syncMutex.withLock {
-        val courses = readQueue<OfflineCourseDto>(context, "q_courses").toList()
-        val schedules = readQueue<OfflineScheduleDto>(context, "q_schedules").toList()
-        val enrollments = readQueue<OfflineEnrollmentDto>(context, "q_enrollments").toList()
-        val sessions = readQueue<OfflineSessionDto>(context, "q_sessions").toList()
-        val ended = readQueue<String>(context, "q_ended").toList()
-        val marks = readQueue<OfflineManualMarkDto>(context, "q_marks").toList()
+        val courses: List<OfflineCourseDto>
+        val schedules: List<OfflineScheduleDto>
+        val enrollments: List<OfflineEnrollmentDto>
+        val sessions: List<OfflineSessionDto>
+        val ended: List<OfflineEndedSessionDto>
+        val scans: List<OfflineScanDto>
+        val marks: List<OfflineManualMarkDto>
+
+        synchronized(queueLock) {
+            courses = readQueue<OfflineCourseDto>(context, "q_courses").toList()
+            schedules = readQueue<OfflineScheduleDto>(context, "q_schedules").toList()
+            enrollments = readQueue<OfflineEnrollmentDto>(context, "q_enrollments").toList()
+            sessions = readQueue<OfflineSessionDto>(context, "q_sessions").toList()
+            ended = readEndedQueue(context).toList()
+            scans = readQueue<OfflineScanDto>(context, "q_scans").toList()
+            marks = readQueue<OfflineManualMarkDto>(context, "q_marks").toList()
+        }
 
         if (courses.isEmpty() && schedules.isEmpty() && enrollments.isEmpty() &&
-            sessions.isEmpty() && ended.isEmpty() && marks.isEmpty()
+            sessions.isEmpty() && ended.isEmpty() && scans.isEmpty() && marks.isEmpty()
         ) {
             return@withLock true
         }
@@ -390,26 +533,55 @@ object TeacherOfflineStore {
                 enrollments = enrollments,
                 sessions = sessions,
                 endedSessionIds = ended,
+                offlineScans = scans,
                 manualMarks = marks
             )
         )
-        if (res.ok) {
+        if (!res.ok) return@withLock false
+
+        val settledStatuses = setOf("VERIFIED", "FLAGGED", "OFFLINE_FLAGGED", "ALREADY_MARKED", "REJECTED")
+        var scansPendingRetry = false
+
+        synchronized(queueLock) {
             val syncedCourses = courses.toSet()
             val syncedSchedules = schedules.toSet()
             val syncedEnrollments = enrollments.toSet()
             val syncedSessions = sessions.toSet()
-            val syncedEnded = ended.toSet()
+            val syncedEndedIds = ended.map { it.sessionId }.toSet()
             val syncedMarks = marks.toSet()
 
             writeQueue(context, "q_courses", readQueue<OfflineCourseDto>(context, "q_courses").filter { it !in syncedCourses })
             writeQueue(context, "q_schedules", readQueue<OfflineScheduleDto>(context, "q_schedules").filter { it !in syncedSchedules })
             writeQueue(context, "q_enrollments", readQueue<OfflineEnrollmentDto>(context, "q_enrollments").filter { it !in syncedEnrollments })
             writeQueue(context, "q_sessions", readQueue<OfflineSessionDto>(context, "q_sessions").filter { it !in syncedSessions })
-            writeQueue(context, "q_ended", readQueue<String>(context, "q_ended").filter { it !in syncedEnded })
+            writeQueue(context, "q_ended", readEndedQueue(context).filter { it.sessionId !in syncedEndedIds })
             writeQueue(context, "q_marks", readQueue<OfflineManualMarkDto>(context, "q_marks").filter { it !in syncedMarks })
-            markSyncedNow(context)
-            return@withLock true
+
+            if (scans.isNotEmpty()) {
+                if (res.scanResults.isEmpty()) {
+                    Log.w("TeacherOfflineStore", "Backend returned no scanResults; keeping offlineScans queued until backend is updated")
+                    scansPendingRetry = true
+                } else {
+                    val resultByLocalId = res.scanResults.filter { !it.localId.isNullOrBlank() }.associateBy { it.localId!! }
+                    val settledLocalIds = mutableSetOf<String>()
+                    for (s in scans) {
+                        val r = resultByLocalId[s.localId]
+                            ?: res.scanResults.firstOrNull { it.rollNo.equals(s.rollNo, ignoreCase = true) }
+                        if (r != null && r.status in settledStatuses) {
+                            settledLocalIds.add(s.localId)
+                        } else {
+                            scansPendingRetry = true
+                        }
+                    }
+                    writeQueue(context, "q_scans", readQueue<OfflineScanDto>(context, "q_scans").filter { it.localId !in settledLocalIds })
+                }
+            }
         }
-        return@withLock false
+
+        if (res.warnings.isNotEmpty()) {
+            Log.w("TeacherOfflineStore", "Sync warnings: ${res.warnings.joinToString("; ")}")
+        }
+        markSyncedNow(context)
+        return@withLock !scansPendingRetry
     }
 }

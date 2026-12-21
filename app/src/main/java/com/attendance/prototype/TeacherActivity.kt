@@ -20,6 +20,16 @@ import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.common.InputImage
+import java.util.concurrent.Executors
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -62,6 +72,12 @@ import javax.crypto.spec.SecretKeySpec
 class TeacherActivity : AppCompatActivity() {
 
     private lateinit var bleAdvertiser: BleBeaconAdvertiser
+    private lateinit var receiptGattServer: TeacherReceiptGattServer
+    private var proofScannerDialog: Dialog? = null
+    private val proofCameraExecutor = Executors.newSingleThreadExecutor()
+    private val proofCameraPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) openScanProofQr() else Toast.makeText(this, "Camera permission is needed to scan proof QRs", Toast.LENGTH_SHORT).show()
+    }
     private lateinit var rootLayout: LinearLayout
     private lateinit var contentContainer: FrameLayout
     private lateinit var navToday: LinearLayout
@@ -104,19 +120,30 @@ class TeacherActivity : AppCompatActivity() {
     private var networkCallbackRegistered = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
+        private fun onValidatedOnline() {
             mainHandler.post {
                 lifecycleScope.launch {
                     try {
-                        TeacherOfflineStore.syncNow(this@TeacherActivity)
+                        val synced = TeacherOfflineStore.syncNow(this@TeacherActivity)
+                        if (!synced) ApiClient.scheduleBackgroundSync(this@TeacherActivity)
                         syncServerClock()
                         refreshAllData()
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.w("TeacherActivity", "Reconnect sync failed: ${e.message}")
+                        ApiClient.scheduleBackgroundSync(this@TeacherActivity)
+                    }
                 }
             }
         }
+        override fun onAvailable(network: Network) {
+            if (isOnline()) onValidatedOnline()
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                onValidatedOnline()
+            }
+        }
     }
-
     private val liveTicker = object : Runnable {
         override fun run() {
             try {
@@ -178,6 +205,11 @@ class TeacherActivity : AppCompatActivity() {
                 mainHandler.post { updateBeaconChipUi() }
             }
         }
+        receiptGattServer = TeacherReceiptGattServer(this).apply {
+            onReceiptReceived = { line ->
+                mainHandler.post { handleIncomingReceipt(line, "BLE") }
+            }
+        }
 
         // Hydrate state immediately from local offline store so offline startup is instant
         hydrateFromOfflineStore()
@@ -221,8 +253,19 @@ class TeacherActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(rosterPoller)
         mainHandler.post(liveTicker)
         mainHandler.post(rosterPoller)
+        if (isOnline() && TeacherOfflineStore.pendingSyncCount(this) > 0) {
+            lifecycleScope.launch {
+                try {
+                    val ok = TeacherOfflineStore.syncNow(this@TeacherActivity)
+                    if (!ok) ApiClient.scheduleBackgroundSync(this@TeacherActivity)
+                    refreshAllData()
+                } catch (e: Exception) {
+                    Log.w("TeacherActivity", "Resume sync failed: ${e.message}")
+                    ApiClient.scheduleBackgroundSync(this@TeacherActivity)
+                }
+            }
+        }
     }
-
     override fun onPause() {
         unregisterNetworkMonitor()
         mainHandler.removeCallbacks(liveTicker)
@@ -234,6 +277,9 @@ class TeacherActivity : AppCompatActivity() {
         unregisterNetworkMonitor()
         mainHandler.removeCallbacks(liveTicker)
         mainHandler.removeCallbacks(rosterPoller)
+        proofScannerDialog?.dismiss()
+        proofCameraExecutor.shutdown()
+        receiptGattServer.stop()
         bleAdvertiser.stop()
         super.onDestroy()
     }
@@ -241,8 +287,12 @@ class TeacherActivity : AppCompatActivity() {
     private fun registerNetworkMonitor() {
         if (networkCallbackRegistered) return
         try {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                .build()
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            cm.registerDefaultNetworkCallback(networkCallback)
+            cm.registerNetworkCallback(req, networkCallback)
             networkCallbackRegistered = true
         } catch (_: Exception) {}
     }
@@ -256,13 +306,7 @@ class TeacherActivity : AppCompatActivity() {
         networkCallbackRegistered = false
     }
 
-    private fun isOnline(): Boolean {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
-
+    private fun isOnline(): Boolean = ApiClient.isValidatedOnline(this)
     private fun dp(v: Int): Int = ThemeHelper.dp(this, v)
     private fun safeStr(s: String?): String = s ?: ""
     private fun <T> safeList(l: List<T>?): List<T> = l ?: emptyList()
@@ -924,6 +968,26 @@ class TeacherActivity : AppCompatActivity() {
         btnRow.addView(actionBtn("Full roster", primary = false, rightMarginDp = 6) { openLiveFullRoster() })
         btnRow.addView(actionBtn("Add manually", primary = false, rightMarginDp = 0) { openLiveManualMark() })
         qrCard.addView(btnRow)
+        val proofQrBtn = TextView(this).apply {
+            text = "Scan proof QR (offline fallback)"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(p.accentBlue)
+            gravity = Gravity.CENTER
+            background = ThemeHelper.raisedBg(this@TeacherActivity, 12)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            ).apply { topMargin = dp(8) }
+            setOnClickListener {
+                if (ContextCompat.checkSelfPermission(this@TeacherActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    openScanProofQr()
+                } else {
+                    proofCameraPermLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+        }
+        qrCard.addView(proofQrBtn)
         col.addView(qrCard)
 
         val rosterBox = LinearLayout(this).apply {
@@ -1128,7 +1192,10 @@ class TeacherActivity : AppCompatActivity() {
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 val st = safeStr(rec.status)
+                val isOfflineLocal = safeList(rec.flags).contains("OFFLINE_LOCAL")
                 val statusLabel = when {
+                    isOfflineLocal && rec.bleVerified -> "Verified (offline · pending sync)"
+                    isOfflineLocal -> "Offline · pending sync"
                     st == "MANUAL_OVERRIDE" -> "Manual"
                     st == "APPROVED_OVERRIDE" -> "Approved"
                     rec.bleVerified -> "BLE ✓"
@@ -1333,11 +1400,19 @@ class TeacherActivity : AppCompatActivity() {
                             lifecycleScope.launch {
                                 try {
                                     val auth = "Bearer ${ApiClient.getTeacherToken(this@TeacherActivity)}"
-                                    ApiClient.create(this@TeacherActivity).manualMark(
-                                        auth,
-                                        ManualMarkRequest(sessionId = sid, rollNo = roll, reason = "ROSTER_MARK")
-                                    )
-                                    Toast.makeText(this@TeacherActivity, "Marked $roll present", Toast.LENGTH_SHORT).show()
+                                    if (st in setOf("FLAGGED", "OFFLINE_FLAGGED")) {
+                                        ApiClient.create(this@TeacherActivity).approveScan(
+                                            auth,
+                                            ScanDecisionRequest(sessionId = sid, rollNo = roll, reason = "ROSTER_APPROVE")
+                                        )
+                                        Toast.makeText(this@TeacherActivity, "Approved $roll", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        ApiClient.create(this@TeacherActivity).manualMark(
+                                            auth,
+                                            ManualMarkRequest(sessionId = sid, rollNo = roll, reason = "ROSTER_MARK")
+                                        )
+                                        Toast.makeText(this@TeacherActivity, "Marked $roll present", Toast.LENGTH_SHORT).show()
+                                    }
                                     sheet.dismiss()
                                     fetchLiveRosterOnly()
                                 } catch (e: retrofit2.HttpException) {
@@ -1572,6 +1647,7 @@ class TeacherActivity : AppCompatActivity() {
                 isEnabled = false
                 text = "Ending class..."
                 lifecycleScope.launch {
+                    receiptGattServer.stop()
                     bleAdvertiser.stop()
                     bleAdvertisingActive = false
                     var endedOnline = false
@@ -1582,6 +1658,7 @@ class TeacherActivity : AppCompatActivity() {
                     } catch (_: Exception) {}
 
                     if (endedOnline) {
+                        TeacherOfflineStore.markSessionEndedIfQueued(this@TeacherActivity, sid)
                         TeacherOfflineStore.saveActiveSession(this@TeacherActivity, null)
                     } else {
                         TeacherOfflineStore.recordOfflineSessionEnd(this@TeacherActivity, sid)
@@ -2012,7 +2089,8 @@ class TeacherActivity : AppCompatActivity() {
     }
 
     private fun shareEnrollmentCode(rollNo: String, code: String) {
-        val message = "Open AttendLock, enter ID $rollNo and code $code within 15 minutes. Don't share it.\nDownload app: https://smartattendance-production-f3d0d029.up.railway.app/app-debug.apk"
+        val dlUrl = TeacherOfflineStore.getLatestApkUrl(this).ifBlank { "https://smartattendance-production-f3d0d029.up.railway.app/app-debug.apk" }
+        val message = "Open AttendLock, enter ID $rollNo and code $code within 15 minutes. Don't share it.\nDownload app: $dlUrl"
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("AttendLock Code", message))
         Toast.makeText(this, "Copied code $code for $rollNo", Toast.LENGTH_SHORT).show()
@@ -2567,6 +2645,7 @@ class TeacherActivity : AppCompatActivity() {
             val h = ApiClient.create(this).getHealth()
             if (h.serverTimeMs > 0L) {
                 serverClockOffsetMs = h.serverTimeMs - System.currentTimeMillis()
+                ApiClient.cacheServerTime(this, h.serverTimeMs)
             }
         } catch (_: Exception) {}
     }
@@ -2630,6 +2709,22 @@ class TeacherActivity : AppCompatActivity() {
             TeacherOfflineStore.saveStudentsOverview(this, freshStudents)
         } catch (_: Exception) {}
 
+        try {
+            val keys = safeList(api.getStudentKeys(auth).students)
+            if (keys.isNotEmpty()) {
+                TeacherOfflineStore.saveStudentKeys(this, keys)
+            }
+        } catch (e: Exception) {
+            Log.w("TeacherActivity", "Student keys refresh skipped: ${e.message}")
+        }
+
+        try {
+            val latest = api.getLatestApp()
+            if (latest.apkUrl.isNotBlank()) {
+                TeacherOfflineStore.saveLatestApkUrl(this, latest.apkUrl)
+            }
+        } catch (_: Exception) {}
+
         if (!activeSessionId.isNullOrBlank()) {
             fetchLiveRosterOnly()
         }
@@ -2658,7 +2753,7 @@ class TeacherActivity : AppCompatActivity() {
             val res = api.getRoster(auth, sid)
             val serverRecords = safeList(res.records)
             val cachedRecords = TeacherOfflineStore.getRoster(this, sid)
-            val pendingRolls = TeacherOfflineStore.queuedManualMarkRolls(this, sid)
+            val pendingRolls = TeacherOfflineStore.queuedManualMarkRolls(this, sid) + TeacherOfflineStore.queuedOfflineScanRolls(this, sid)
             val serverRolls = serverRecords.map { safeStr(it.studentId).uppercase() }.toSet()
             val extraLocal = cachedRecords.filter {
                 val r = safeStr(it.studentId).uppercase()
@@ -2856,10 +2951,179 @@ class TeacherActivity : AppCompatActivity() {
         val btAdapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
         if (btAdapter?.isEnabled == true) {
             bleAdvertiser.updateToken(buildBleBytes(sid, sec, slot))
+            receiptGattServer.start()
         } else {
             bleAdvertisingActive = false
             updateBeaconChipUi()
         }
+    }
+
+    private fun handleIncomingReceipt(rawLine: String, sourceLabel: String) {
+        val sid = activeSessionId
+        val sec = activeSessionSecret
+        if (sid.isNullOrBlank() || sec.isNullOrBlank()) {
+            Toast.makeText(this, "No active session to receive $sourceLabel receipt", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val parsed = OfflineReceipt.parse(rawLine)
+        if (parsed == null) {
+            Log.w("TeacherActivity", "Rejected malformed $sourceLabel receipt")
+            return
+        }
+        if (parsed.sessionId != sid) {
+            Toast.makeText(this, "Receipt is for another session (${parsed.sessionId})", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val teacherNowSlot = (System.currentTimeMillis() + serverClockOffsetMs) / 10_000L
+        val sessionStartSlot = if (activeStartedAtMs > 0L) activeStartedAtMs / 10_000L else teacherNowSlot
+        if (parsed.timeSlot < sessionStartSlot - 2 || parsed.timeSlot > teacherNowSlot + 2) {
+            Toast.makeText(this, "Receipt slot out of range for ${parsed.rollNo}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!OfflineReceipt.verifyQrHmac(sec, sid, parsed.timeSlot, parsed.nonce, parsed.qrHmac)) {
+            Toast.makeText(this, "Invalid QR signature from ${parsed.rollNo}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bleValid = OfflineReceipt.verifyBleToken(sec, sid, parsed.timeSlot, parsed.bleTokenHex)
+
+        val keyMap = TeacherOfflineStore.getStudentKeyMap(this)
+        val cachedKey = keyMap[parsed.rollNo]
+        var keyPending = false
+        if (cachedKey != null && cachedKey.publicKeyBase64.isNotBlank()) {
+            val sigOk = OfflineReceipt.verifyStudentSignature(
+                publicKeyBase64 = cachedKey.publicKeyBase64,
+                sessionId = parsed.sessionId,
+                rollNo = parsed.rollNo,
+                timeSlot = parsed.timeSlot,
+                scanTimestampMs = parsed.scanTimestampMs,
+                bleTokenHex = parsed.bleTokenHex,
+                isOffline = parsed.isOffline,
+                signatureBase64 = parsed.signatureBase64
+            )
+            if (!sigOk) {
+                Toast.makeText(this, "Rejected bad device signature for ${parsed.rollNo}", Toast.LENGTH_SHORT).show()
+                return
+            }
+        } else {
+            keyPending = true
+        }
+
+        val dName = cachedKey?.displayName?.ifBlank { "" }
+            ?: studentsOverview.firstOrNull { safeStr(it.rollNo).equals(parsed.rollNo, ignoreCase = true) }?.displayName.orEmpty()
+
+        latestRosterRecords = TeacherOfflineStore.recordOfflineScan(
+            context = this,
+            scan = OfflineReceipt.toOfflineScanDto(parsed),
+            displayName = dName,
+            bleVerifiedLocal = bleValid,
+            keyPending = keyPending
+        )
+        val statusMsg = if (bleValid) "Verified (offline)" else "Needs review (no BLE)"
+        Toast.makeText(this, "${parsed.rollNo}: $statusMsg via $sourceLabel", Toast.LENGTH_SHORT).show()
+        if (currentTab == 1) {
+            updateLiveDynamicViews(forceRosterRedraw = true)
+        }
+    }
+
+    @androidx.annotation.OptIn(ExperimentalGetImage::class)
+    private fun openScanProofQr() {
+        if (proofScannerDialog?.isShowing == true) return
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        proofScannerDialog = dialog
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val previewView = PreviewView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        }
+        root.addView(previewView)
+
+        val closeBtn = TextView(this).apply {
+            text = "✕ Close"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#990F172A"))
+                cornerRadius = dp(20).toFloat()
+            }
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply { leftMargin = dp(16); topMargin = dp(36) }
+            setOnClickListener { dialog.dismiss() }
+        }
+        val hint = TextView(this).apply {
+            text = "Point at the student's Show proof QR"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#990F172A"))
+                cornerRadius = dp(16).toFloat()
+            }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(32) }
+        }
+        root.addView(closeBtn)
+        root.addView(hint)
+
+        val scanner = BarcodeScanning.getClient()
+        val handled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+
+        dialog.setOnDismissListener {
+            proofScannerDialog = null
+            try { scanner.close() } catch (_: Exception) {}
+            try { cameraProviderFuture.get().unbindAll() } catch (_: Exception) {}
+        }
+
+        dialog.setContentView(root)
+        dialog.show()
+
+        cameraProviderFuture.addListener({
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                cameraProvider.unbindAll()
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(proofCameraExecutor) { imageProxy ->
+                    val mediaImage = imageProxy.image
+                    if (mediaImage == null || handled.get()) {
+                        imageProxy.close()
+                        return@setAnalyzer
+                    }
+                    val input = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                    scanner.process(input)
+                        .addOnSuccessListener { barcodes ->
+                            val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue ?: return@addOnSuccessListener
+                            if (raw.startsWith("v1|") && handled.compareAndSet(false, true)) {
+                                runOnUiThread {
+                                    dialog.dismiss()
+                                    handleIncomingReceipt(raw, "Proof QR")
+                                }
+                            }
+                        }
+                        .addOnCompleteListener { imageProxy.close() }
+                }
+                cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            } catch (e: Exception) {
+                Toast.makeText(this, "Camera error: ${e.message}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+        }, ContextCompat.getMainExecutor(this))
     }
 
     private fun secretBytes(secretHex: String): ByteArray {
